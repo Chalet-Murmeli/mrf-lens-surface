@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from mrf_lens_surface.dwell_update.contracts import DwellUpdateConfig
+from mrf_lens_surface.dwell_update.contracts import DwellUpdateConfig, DwellUpdateOutcome
 from mrf_lens_surface.dwell_update.service import DwellUpdaterService
 from mrf_lens_surface.figure_sentry.contracts import FigureSentryConfig
 from mrf_lens_surface.figure_sentry.service import FigureSentryService
@@ -79,9 +79,17 @@ class OpticsApiApplication:
     def handle_reconcile(self, query_params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         lens_values = query_params.get("lens_serial")
         lens_serial = lens_values[0].strip() if lens_values and lens_values[0].strip() else None
-        summary = self.diff_service.summarize_store(lens_serial=lens_serial)
-        flags = [f.to_dict() for f in self.store.list_flagged_annuli(lens_serial=lens_serial, active_only=True)]
-        return int(HTTPStatus.OK), {"summary": summary.to_dict(), "active_flags": flags}
+        history_values = query_params.get("include_history")
+        include_history = bool(history_values) and history_values[0].strip().lower() in {"1", "true", "yes"}
+        view = self.diff_service.reconcile_view(lens_serial=lens_serial, include_history=include_history)
+        body: dict[str, Any] = {
+            "summary": view["summary"].to_dict(),
+            "active_flags": [f.to_dict() for f in view["active_flags"]],
+            "decisions": [d.to_dict() for d in view["decisions"]],
+        }
+        if include_history:
+            body["decision_history"] = [d.to_dict() for d in view["decision_history"]]
+        return int(HTTPStatus.OK), body
 
     def handle_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if "target_version" not in payload:
@@ -122,9 +130,24 @@ class OpticsApiApplication:
                 if existing.payload_hash != payload_hash:
                     raise CommitConflictError(f"batch_id '{batch_id}' already committed with different payload")
                 ckpt = self.store.get_checkpoint(existing.checkpoint_id)
+                prior = self.store.find_decisions_by_batch_id(batch_id)
                 return int(HTTPStatus.OK), {
                     "deduplicated": True, "commit_receipt": existing.to_dict(),
                     "checkpoint": ckpt.to_dict() if ckpt else None,
+                    "decisions": [d.to_dict() for d in prior],
+                    "store_summary": self.diff_service.summarize_store().to_dict(),
+                }
+
+            prior_decisions = self.store.find_decisions_by_batch_id(batch_id)
+            if prior_decisions:
+                if any(d.payload_hash != payload_hash for d in prior_decisions):
+                    raise CommitConflictError(f"batch_id '{batch_id}' already adjudicated with different payload")
+                # A batch whose model update was blocked stays blocked: replaying it must not
+                # rewrite the online model, and the recorded verdict is returned as-is.
+                return int(HTTPStatus.OK), {
+                    "deduplicated": True,
+                    "model_update_blocked": any(d.model_update_blocked for d in prior_decisions),
+                    "decisions": [d.to_dict() for d in prior_decisions],
                     "store_summary": self.diff_service.summarize_store().to_dict(),
                 }
 
@@ -151,13 +174,27 @@ class OpticsApiApplication:
                 abs(sharded_sum.grad_bias - full_sum.grad_bias),
                 max((abs(a - b) for a, b in zip(sharded_sum.grad_weights, full_sum.grad_weights)), default=0.0),
             )
-            outcome = self.updater.commit_reduction_update(
-                batch_id=batch_id, payload_hash=payload_hash, summary=sharded_sum,
-                cutoff_dropped=cap_stats.cutoff_dropped, expected_version=commit_expected,
-            )
+            # Evaluate the candidate update purely first: an out-of-limit degraded batch must
+            # not rewrite the online dwell model.
+            candidate = self.updater.apply_reduction_pure(pre_state, sharded_sum)
             lens_reports = self.diff_service.reconcile_batch(
-                adjusted, pre_state=outcome.previous_state, post_state=outcome.updated_state,
+                adjusted, pre_state=pre_state, post_state=candidate.updated_state,
                 sentry_report=sentry_report, parity_max_diff=parity_diff,
+            )
+            gate = self.diff_service.evaluate_update_gate(lens_reports)
+            if gate.blocked:
+                outcome = DwellUpdateOutcome(
+                    pre_state, pre_state, candidate.raw_grad_norm, candidate.clipped_grad_norm,
+                    candidate.was_clipped, candidate.effective_lr,
+                )
+            else:
+                outcome = self.updater.commit_reduction_update(
+                    batch_id=batch_id, payload_hash=payload_hash, summary=sharded_sum,
+                    cutoff_dropped=cap_stats.cutoff_dropped, expected_version=commit_expected,
+                )
+            decision_records = self.diff_service.persist_lens_decisions(
+                batch_id=batch_id, payload_hash=payload_hash, reports=lens_reports,
+                model_update_blocked=gate.blocked, online_checkpoint_step=outcome.updated_state.step,
             )
         except (ValueError, TypeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
@@ -166,6 +203,7 @@ class OpticsApiApplication:
 
         return int(HTTPStatus.OK), {
             "deduplicated": False, "calibration_version": active_cal.version,
+            "model_update_blocked": gate.blocked, "update_gate": gate.to_dict(),
             "capture": {"total_received": cap_stats.total_received, "active_count": cap_stats.active_count,
                         "masked_count": cap_stats.masked_count, "cutoff_dropped": cap_stats.cutoff_dropped},
             "normalization": {"sentinel_repairs": norm_report.sentinel_repairs,
@@ -173,6 +211,7 @@ class OpticsApiApplication:
                               "zero_variance_channels": list(norm_report.zero_variance_channels)},
             "sentry": sentry_report.to_dict(), "reduction": sharded_sum.to_dict(),
             "update": outcome.to_dict(), "reconcile": [r.to_dict() for r in lens_reports],
+            "decisions": [d.to_dict() for d in decision_records],
         }
 
     def dispatch(self, method: str, raw_path: str, body_bytes: bytes = b"") -> tuple[int, dict[str, Any]]:

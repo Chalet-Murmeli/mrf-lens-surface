@@ -96,6 +96,70 @@ class FlaggedAnnulusRecord:
 
 
 @dataclass(frozen=True)
+class LensDecisionRecord:
+    """Persisted per-lens reconcile verdict (HOLD / LOCAL_RELEASE / RELEASE) for one batch."""
+
+    decision_id: int
+    batch_id: str
+    payload_hash: str
+    lens_serial: str
+    calibration_version: int
+    checkpoint_step: int
+    decision: str
+    release_scope: str
+    full_release_allowed: bool
+    model_update_blocked: bool
+    pre_rmse_nm: float
+    post_rmse_nm: float
+    max_pv_error_nm: float
+    measured_zones: tuple[str, ...]
+    missing_zones: tuple[str, ...]
+    usable_zones: tuple[str, ...]
+    hold_reasons: tuple[str, ...]
+    active: bool
+    created_ts: float
+    deduplicated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["measured_zones"] = list(self.measured_zones)
+        data["missing_zones"] = list(self.missing_zones)
+        data["usable_zones"] = list(self.usable_zones)
+        data["hold_reasons"] = list(self.hold_reasons)
+        return data
+
+
+@dataclass(frozen=True)
+class ReconcileSnapshot:
+    """Atomically read active calibration, online checkpoint, flags, and lens decisions."""
+
+    active_calibration: FluidCalibrationSnapshot | None
+    latest_checkpoint: SurfaceCheckpoint | None
+    flagged_annuli: tuple[FlaggedAnnulusRecord, ...]
+    lens_decisions: tuple[LensDecisionRecord, ...]
+
+
+@dataclass(frozen=True)
+class LensDecisionEntry:
+    """Input payload for persisting one lens reconcile verdict under a batch."""
+
+    lens_serial: str
+    calibration_version: int
+    checkpoint_step: int
+    decision: str
+    release_scope: str
+    full_release_allowed: bool
+    model_update_blocked: bool
+    pre_rmse_nm: float
+    post_rmse_nm: float
+    max_pv_error_nm: float
+    measured_zones: tuple[str, ...]
+    missing_zones: tuple[str, ...]
+    usable_zones: tuple[str, ...]
+    hold_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RollbackReceipt:
     """Audit receipt returned after atomic rollback to an earlier calibration version."""
 
@@ -106,3 +170,4 @@ class RollbackReceipt:
     deactivated_flags: int
     restored_checkpoint_id: int | None
     reason: str
+    deactivated_decisions: int = 0

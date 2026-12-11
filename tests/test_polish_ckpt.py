@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from mrf_lens_surface.polish_ckpt.contracts import (
     CalibrationVersionError,
     CommitConflictError,
+    LensDecisionEntry,
 )
 from mrf_lens_surface.polish_ckpt.service import PolishCheckpointStore
 
@@ -180,6 +182,87 @@ class TestPolishCkpt(unittest.TestCase):
         try:
             with self.assertRaises(CalibrationVersionError):
                 store.rollback_to_version(99)
+        finally:
+            store.close()
+
+    def _decision_entry(self, version: int, *, lens: str = "ASP-L420-001", step: int = 1) -> LensDecisionEntry:
+        return LensDecisionEntry(
+            lens_serial=lens, calibration_version=version, checkpoint_step=step, decision="HOLD",
+            release_scope="NONE", full_release_allowed=False, model_update_blocked=True,
+            pre_rmse_nm=10.0, post_rmse_nm=12.5, max_pv_error_nm=240.0,
+            measured_zones=("Z01_CENTER", "Z02_MID"), missing_zones=("Z03_OUTER", "Z04_MARGIN"),
+            usable_zones=(), hold_reasons=("max_pv_error_nm=240.00>180.0",),
+        )
+
+    def test_lens_decisions_are_idempotent_and_conflict_on_payload_mismatch(self) -> None:
+        store = PolishCheckpointStore(":memory:")
+        try:
+            v1 = store.save_calibration([0.0] * 5, [0.0] * 5, [1.0] * 5, note="v1")
+            entry = self._decision_entry(v1.version)
+            first = store.record_lens_decisions(batch_id="b-hold", payload_hash="h-1", entries=[entry])
+            replay = store.record_lens_decisions(batch_id="b-hold", payload_hash="h-1", entries=[entry])
+            self.assertEqual(len(first), 1)
+            self.assertFalse(first[0].deduplicated)
+            self.assertTrue(replay[0].deduplicated)
+            self.assertEqual(first[0].decision_id, replay[0].decision_id)
+            self.assertEqual(len(store.list_lens_decisions()), 1)
+
+            with self.assertRaises(CommitConflictError):
+                store.record_lens_decisions(batch_id="b-hold", payload_hash="h-DIFFERENT", entries=[entry])
+            found = store.find_decisions_by_batch_id("b-hold")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].decision, "HOLD")
+            self.assertTrue(found[0].model_update_blocked)
+        finally:
+            store.close()
+
+    def test_reconcile_snapshot_is_atomic_under_concurrent_rollback(self) -> None:
+        store = PolishCheckpointStore(":memory:")
+        try:
+            v1 = store.save_calibration([0.0] * 5, [0.0] * 5, [1.0] * 5, note="v1")
+            store.commit_surface_update(
+                batch_id="b-v1", payload_hash="d1", calibration_version=v1.version, step=1,
+                weights=[0.1] * 5, bias=10.0, grad_norm=0.8, effective_weight=5.0,
+                accepted_count=5, masked_count=0, cutoff_dropped=0,
+            )
+            v2 = store.save_calibration([1.0] * 5, [0.0] * 5, [2.0] * 5, note="v2")
+            store.commit_surface_update(
+                batch_id="b-v2", payload_hash="d2", calibration_version=v2.version, step=1,
+                weights=[0.9] * 5, bias=22.0, grad_norm=3.2, effective_weight=5.0,
+                accepted_count=5, masked_count=0, cutoff_dropped=0,
+            )
+            store.record_lens_decisions(batch_id="b-v2", payload_hash="d2", entries=[self._decision_entry(v2.version)])
+
+            stop = threading.Event()
+            inconsistencies: list[tuple[int, int]] = []
+
+            def toggle_rollback() -> None:
+                target = v1.version
+                while not stop.is_set():
+                    store.rollback_to_version(target, reason="chaos")
+                    target = v2.version if target == v1.version else v1.version
+
+            def read_snapshots() -> None:
+                while not stop.is_set():
+                    snap = store.read_reconcile_snapshot()
+                    if snap.active_calibration is not None and snap.latest_checkpoint is not None:
+                        if snap.latest_checkpoint.calibration_version != snap.active_calibration.version:
+                            inconsistencies.append(
+                                (snap.active_calibration.version, snap.latest_checkpoint.calibration_version)
+                            )
+                    for record in snap.lens_decisions:
+                        if snap.active_calibration is not None and record.calibration_version > snap.active_calibration.version:
+                            inconsistencies.append((snap.active_calibration.version, record.calibration_version))
+
+            workers = [threading.Thread(target=toggle_rollback) for _ in range(2)]
+            readers = [threading.Thread(target=read_snapshots) for _ in range(4)]
+            for thread in workers + readers:
+                thread.start()
+            threading.Event().wait(0.4)
+            stop.set()
+            for thread in workers + readers:
+                thread.join(timeout=5)
+            self.assertEqual(inconsistencies, [])
         finally:
             store.close()
 

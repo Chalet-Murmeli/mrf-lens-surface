@@ -38,7 +38,7 @@ def generate_aspheric_scan_dataset(
     samples: list[AnnulusScanSample] = []
     for idx in range(num_items):
         lens_serial = f"ASP-L420-{(idx % max(1, lens_count)) + 1:03d}"
-        zone = _ZONES[idx % len(_ZONES)]
+        zone = _ZONES[(idx // max(1, lens_count)) % len(_ZONES)]
         masked_edge = include_edge_masks and (idx % 9 == 0)
         wheel_rpm = 180.0 + rng.uniform(-18.0, 18.0)
         coil_current_a = 12.5 + rng.uniform(-1.8, 1.8)

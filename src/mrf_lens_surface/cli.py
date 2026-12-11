@@ -9,6 +9,7 @@ import os
 import sys
 from typing import Sequence
 
+from mrf_lens_surface.dwell_update.contracts import DwellUpdateOutcome
 from mrf_lens_surface.dwell_update.service import DwellUpdaterService
 from mrf_lens_surface.figure_sentry.service import FigureSentryService
 from mrf_lens_surface.fluid_norm.service import FluidNormalizerService
@@ -41,16 +42,30 @@ def run_demo() -> dict[str, object]:
         adjusted, sentry_report = sentry.arbitrate_and_persist(normalized, batch_id="demo-batch-001", persist_flags=True)
         pre_state = updater.load_current_state(cal.version)
         summary, _ = reducer.reduce_annulus_sharded(adjusted, weights=pre_state.weights, bias=pre_state.bias, calibration_version=cal.version)
-        outcome = updater.commit_reduction_update(
-            batch_id="demo-batch-001", payload_hash=compute_payload_digest(dataset),
-            summary=summary, cutoff_dropped=cap_stats.cutoff_dropped, expected_version=cal.version,
-        )
+        payload_hash = compute_payload_digest(dataset)
+        candidate = updater.apply_reduction_pure(pre_state, summary)
         reconcile = diff_svc.reconcile_batch(
-            adjusted, pre_state=outcome.previous_state, post_state=outcome.updated_state,
+            adjusted, pre_state=pre_state, post_state=candidate.updated_state,
             sentry_report=sentry_report, parity_max_diff=max(parity.mode_max_diffs.values(), default=0.0),
+        )
+        gate = diff_svc.evaluate_update_gate(reconcile)
+        if gate.blocked:
+            outcome = DwellUpdateOutcome(
+                pre_state, pre_state, candidate.raw_grad_norm, candidate.clipped_grad_norm,
+                candidate.was_clipped, candidate.effective_lr,
+            )
+        else:
+            outcome = updater.commit_reduction_update(
+                batch_id="demo-batch-001", payload_hash=payload_hash,
+                summary=summary, cutoff_dropped=cap_stats.cutoff_dropped, expected_version=cal.version,
+            )
+        diff_svc.persist_lens_decisions(
+            batch_id="demo-batch-001", payload_hash=payload_hash, reports=reconcile,
+            model_update_blocked=gate.blocked, online_checkpoint_step=outcome.updated_state.step,
         )
         return {
             "mode": "demo", "calibration_version": cal.version,
+            "model_update_blocked": gate.blocked, "update_gate": gate.to_dict(),
             "capture": {"total_received": cap_stats.total_received, "active_count": cap_stats.active_count, "masked_count": cap_stats.masked_count},
             "normalization_repairs": norm_report.sentinel_repairs, "parity": parity.to_dict(),
             "checkpoint": outcome.checkpoint.to_dict() if outcome.checkpoint else None,

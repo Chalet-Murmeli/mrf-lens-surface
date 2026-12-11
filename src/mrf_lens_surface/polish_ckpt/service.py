@@ -12,7 +12,8 @@ from typing import Sequence
 
 from .contracts import (
     CalibrationVersionError, CommitConflictError, FlaggedAnnulusRecord,
-    FluidCalibrationSnapshot, RollbackReceipt, ScanCommitReceipt, SurfaceCheckpoint,
+    FluidCalibrationSnapshot, LensDecisionEntry, LensDecisionRecord, ReconcileSnapshot,
+    RollbackReceipt, ScanCommitReceipt, SurfaceCheckpoint,
 )
 
 _SCHEMA_SQL = """
@@ -41,8 +42,21 @@ CREATE TABLE IF NOT EXISTS flagged_annuli (
     annulus_zone TEXT NOT NULL, scan_ts REAL NOT NULL, action TEXT NOT NULL,
     severity REAL NOT NULL, reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS lens_hold_decisions (
+    decision_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL, calibration_version INTEGER NOT NULL,
+    checkpoint_step INTEGER NOT NULL, lens_serial TEXT NOT NULL,
+    decision TEXT NOT NULL, release_scope TEXT NOT NULL,
+    full_release_allowed INTEGER NOT NULL, model_update_blocked INTEGER NOT NULL,
+    pre_rmse_nm REAL NOT NULL, post_rmse_nm REAL NOT NULL, max_pv_error_nm REAL NOT NULL,
+    measured_zones_json TEXT NOT NULL, missing_zones_json TEXT NOT NULL,
+    usable_zones_json TEXT NOT NULL, hold_reasons_json TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1, created_ts REAL NOT NULL,
+    UNIQUE(batch_id, lens_serial)
+);
 CREATE INDEX IF NOT EXISTS idx_ckpt_active_ver ON surface_checkpoints(active, calibration_version, checkpoint_id);
 CREATE INDEX IF NOT EXISTS idx_flagged_active_lens ON flagged_annuli(active, lens_serial, calibration_version);
+CREATE INDEX IF NOT EXISTS idx_decisions_active_lens ON lens_hold_decisions(active, lens_serial, calibration_version);
 """
 
 
@@ -94,6 +108,23 @@ class PolishCheckpointStore:
             checkpoint_id=int(row["checkpoint_id"]), accepted_count=int(row["accepted_count"]),
             masked_count=int(row["masked_count"]), cutoff_dropped=int(row["cutoff_dropped"]),
             created_ts=float(row["created_ts"]), deduplicated=deduplicated,
+        )
+
+    def _to_decision(self, row: sqlite3.Row, deduplicated: bool = False) -> LensDecisionRecord:
+        return LensDecisionRecord(
+            decision_id=int(row["decision_id"]), batch_id=str(row["batch_id"]),
+            payload_hash=str(row["payload_hash"]), lens_serial=str(row["lens_serial"]),
+            calibration_version=int(row["calibration_version"]), checkpoint_step=int(row["checkpoint_step"]),
+            decision=str(row["decision"]), release_scope=str(row["release_scope"]),
+            full_release_allowed=bool(row["full_release_allowed"]),
+            model_update_blocked=bool(row["model_update_blocked"]),
+            pre_rmse_nm=float(row["pre_rmse_nm"]), post_rmse_nm=float(row["post_rmse_nm"]),
+            max_pv_error_nm=float(row["max_pv_error_nm"]),
+            measured_zones=tuple(str(z) for z in json.loads(row["measured_zones_json"])),
+            missing_zones=tuple(str(z) for z in json.loads(row["missing_zones_json"])),
+            usable_zones=tuple(str(z) for z in json.loads(row["usable_zones_json"])),
+            hold_reasons=tuple(str(r) for r in json.loads(row["hold_reasons_json"])),
+            active=bool(row["active"]), created_ts=float(row["created_ts"]), deduplicated=deduplicated,
         )
 
     def save_calibration(
@@ -251,6 +282,78 @@ class PolishCheckpointStore:
                 for r in rows
             ]
 
+    def record_lens_decisions(
+        self, *, batch_id: str, payload_hash: str, entries: Sequence[LensDecisionEntry],
+        created_ts: float | None = None,
+    ) -> list[LensDecisionRecord]:
+        """Persist one batch of lens reconcile verdicts idempotently under UNIQUE(batch_id, lens_serial)."""
+        now_ts = float(created_ts if created_ts is not None else time.time())
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM lens_hold_decisions WHERE batch_id = ? ORDER BY lens_serial ASC", (batch_id,),
+                ).fetchall()
+                if existing:
+                    for row in existing:
+                        if str(row["payload_hash"]) != payload_hash:
+                            raise CommitConflictError(
+                                f"batch_id '{batch_id}' already adjudicated with a different payload digest"
+                            )
+                    self._conn.execute("COMMIT")
+                    return [self._to_decision(r, deduplicated=True) for r in existing]
+                for entry in entries:
+                    self._conn.execute(
+                        "INSERT INTO lens_hold_decisions (batch_id, payload_hash, calibration_version, checkpoint_step, lens_serial, "
+                        "decision, release_scope, full_release_allowed, model_update_blocked, pre_rmse_nm, post_rmse_nm, max_pv_error_nm, "
+                        "measured_zones_json, missing_zones_json, usable_zones_json, hold_reasons_json, active, created_ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                        (
+                            batch_id, payload_hash, int(entry.calibration_version), int(entry.checkpoint_step), entry.lens_serial,
+                            entry.decision, entry.release_scope, int(entry.full_release_allowed), int(entry.model_update_blocked),
+                            float(entry.pre_rmse_nm), float(entry.post_rmse_nm), float(entry.max_pv_error_nm),
+                            json.dumps([str(z) for z in entry.measured_zones]), json.dumps([str(z) for z in entry.missing_zones]),
+                            json.dumps([str(z) for z in entry.usable_zones]), json.dumps([str(r) for r in entry.hold_reasons]), now_ts,
+                        ),
+                    )
+                rows = self._conn.execute(
+                    "SELECT * FROM lens_hold_decisions WHERE batch_id = ? ORDER BY lens_serial ASC", (batch_id,),
+                ).fetchall()
+                self._conn.execute("COMMIT")
+                return [self._to_decision(r, deduplicated=False) for r in rows]
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def find_decisions_by_batch_id(self, batch_id: str, *, active_only: bool = False) -> list[LensDecisionRecord]:
+        with self._lock:
+            where = "WHERE batch_id = ?" + (" AND active = 1" if active_only else "")
+            rows = self._conn.execute(
+                f"SELECT * FROM lens_hold_decisions {where} ORDER BY lens_serial ASC", (batch_id,),
+            ).fetchall()
+            return [self._to_decision(r) for r in rows]
+
+    def list_lens_decisions(self, *, lens_serial: str | None = None, active_only: bool = True) -> list[LensDecisionRecord]:
+        with self._lock:
+            clauses, params = [], []
+            if active_only:
+                clauses.append("active = 1")
+            if lens_serial is not None:
+                clauses.append("lens_serial = ?")
+                params.append(lens_serial)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._conn.execute(f"SELECT * FROM lens_hold_decisions {where} ORDER BY decision_id ASC", params).fetchall()
+            return [self._to_decision(r) for r in rows]
+
+    def read_reconcile_snapshot(self, *, lens_serial: str | None = None, active_only: bool = True) -> ReconcileSnapshot:
+        """Atomically read active calibration, its latest checkpoint, flags, and lens decisions."""
+        with self._lock:
+            active_cal = self.get_active_calibration()
+            latest_ckpt = self.get_latest_checkpoint(active_cal.version) if active_cal is not None else None
+            flags = self.list_flagged_annuli(lens_serial=lens_serial, active_only=active_only)
+            decisions = self.list_lens_decisions(lens_serial=lens_serial, active_only=active_only)
+            return ReconcileSnapshot(active_cal, latest_ckpt, tuple(flags), tuple(decisions))
+
     def rollback_to_version(self, target_version: int, reason: str = "calibration_rollback") -> RollbackReceipt:
         """Atomically reactivate an earlier calibration and isolate newer dirty state."""
         with self._lock:
@@ -265,11 +368,13 @@ class PolishCheckpointStore:
                 self._conn.execute("UPDATE fluid_calibrations SET active = 1, rolled_back = 0 WHERE version = ?", (int(target_version),))
                 cur_ckpt = self._conn.execute("UPDATE surface_checkpoints SET active = 0 WHERE calibration_version > ? AND active = 1", (int(target_version),))
                 cur_flags = self._conn.execute("UPDATE flagged_annuli SET active = 0 WHERE calibration_version > ? AND active = 1", (int(target_version),))
+                cur_decisions = self._conn.execute("UPDATE lens_hold_decisions SET active = 0 WHERE calibration_version > ? AND active = 1", (int(target_version),))
                 restored = self._conn.execute("SELECT checkpoint_id FROM surface_checkpoints WHERE calibration_version = ? AND active = 1 ORDER BY checkpoint_id DESC LIMIT 1", (int(target_version),)).fetchone()
                 self._conn.execute("COMMIT")
                 return RollbackReceipt(
                     int(target_version), prev_ver, int(cur_cal.rowcount), int(cur_ckpt.rowcount),
                     int(cur_flags.rowcount), int(restored["checkpoint_id"]) if restored else None, reason,
+                    int(cur_decisions.rowcount),
                 )
             except Exception:
                 self._conn.execute("ROLLBACK")

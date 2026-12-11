@@ -41,9 +41,18 @@
    - `figure_sentry` 基于稳健中位数与 MAD 识别异常 `pv_error_nm` 与 `rms_removal_nm`，超出隔离阈值的环带置为 `quarantine`（有效权重归零），轻度超限置为 `downweight`（权重折减）。
    - `dwell_update` 对归约后的梯度向量实施全局 L2 范数裁剪（默认上限 `max_grad_norm = 5.0`），并按步数执行反平方根步长衰减。
 6. **幂等提交与版本回滚隔离**：
-   - `polish_ckpt` 使用 SQLite WAL 模式持久化四张表：`fluid_calibrations`、`surface_checkpoints`、`scan_commit_journal`、`flagged_annuli`。
+   - `polish_ckpt` 使用 SQLite WAL 模式持久化五张表：`fluid_calibrations`、`surface_checkpoints`、`scan_commit_journal`、`flagged_annuli`、`lens_hold_decisions`。
    - 重复提交相同 `batch_id` 且内容哈希一致时直接返回已提交检查点，不重复累计步数；相同 `batch_id` 但内容哈希不同时抛出冲突错误。
-   - 回滚至历史 `calibration_version` 时，原子停用其后的标定与检查点记录，并强制后续计算绑定激活版本。
+   - 回滚至历史 `calibration_version` 时，原子停用其后的标定、检查点、异常环带标记与透镜判定记录（仅停用不删除，历史判定仍可追查），并强制后续计算绑定激活版本。
+7. **超限劣化批次在线模型更新闸门**：
+   - 每个批次先以纯函数方式评估候选更新（`apply_reduction_pure`），再按透镜计算对账报告。
+   - 当某透镜同时满足 `max_pv_error_nm > max_pv_hold_nm`（峰谷超限）且 `rmse_improvement_nm < 0`（面形劣化）时，判定该批次为超限劣化批次，`dwell_update` 不得提交新检查点，在线模型保持原状态；闸门结论与透镜判定一并持久化。
+   - 被拦截批次按 `batch_id` 幂等记录：重启后重试同一批次仅返回已记录结论，不会改写在线模型；同 `batch_id` 不同内容哈希返回冲突。
+8. **环带覆盖裁定与分级放行**：
+   - 整镜放行（`RELEASE`/`FULL`）以质量指标合格且 `required_zones` 全部环带具有效测量为前提。
+   - 外环（默认 `Z03_OUTER`、`Z04_MARGIN`）或其他必需环带缺测时，判定为 `LOCAL_RELEASE`/`LOCAL`，系统裁定可用范围为已测环带集合（`usable_zones`），局部修形可继续，但 `full_release_allowed = False`。
+   - 质量挂起（`HOLD`/`NONE`）优先于覆盖判定；无有效样本的透镜直接挂起（`insufficient_active_samples`）。
+9. **对账快照一致性**：`surface_diff` 汇总对账时，激活标定版本、在线模型最新检查点、异常环带标记与透镜判定在同一存储锁内原子读取；并发回滚期间，对账视图与在线模型始终对应同一标定版本。
 
 ## 3. SQLite 持久化表结构
 
@@ -51,6 +60,7 @@
 - `surface_checkpoints(checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, calibration_version INTEGER, step INTEGER, weights_json TEXT, bias REAL, grad_norm REAL, effective_weight REAL, active INTEGER, created_ts REAL, batch_id TEXT)`
 - `scan_commit_journal(commit_key TEXT PRIMARY KEY, batch_id TEXT UNIQUE, payload_hash TEXT, calibration_version INTEGER, checkpoint_id INTEGER, accepted_count INTEGER, masked_count INTEGER, cutoff_dropped INTEGER, created_ts REAL)`
 - `flagged_annuli(flag_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT, calibration_version INTEGER, lens_serial TEXT, annulus_zone TEXT, scan_ts REAL, action TEXT, severity REAL, reason TEXT, active INTEGER)`
+- `lens_hold_decisions(decision_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT, payload_hash TEXT, calibration_version INTEGER, checkpoint_step INTEGER, lens_serial TEXT, decision TEXT, release_scope TEXT, full_release_allowed INTEGER, model_update_blocked INTEGER, pre_rmse_nm REAL, post_rmse_nm REAL, max_pv_error_nm REAL, measured_zones_json TEXT, missing_zones_json TEXT, usable_zones_json TEXT, hold_reasons_json TEXT, active INTEGER, created_ts REAL, UNIQUE(batch_id, lens_serial))`
 
 ## 4. HTTP API 与 CLI 契约
 
@@ -60,10 +70,10 @@
 |---|---|
 | `GET /healthz` | 返回服务存活状态、激活标定版本与当前检查点步数 |
 | `GET /routes` | 返回全部已注册路由与请求说明 |
-| `POST /api/optics/scans` | 提交环带扫描微批（支持 `batch_id`、`cutoff_ts`、`expected_version`、`records`），返回提交结果与对账摘要 |
+| `POST /api/optics/scans` | 提交环带扫描微批（支持 `batch_id`、`cutoff_ts`、`expected_version`、`recalibrate`、`records`），先评估超限劣化闸门再决定是否提交在线模型，返回提交结果、闸门结论与对账摘要 |
 | `GET /api/optics/calibrations` | 返回所有标定版本及激活状态 |
-| `POST /api/optics/rollback` | 请求体 `{"target_version": int, "reason": str}`，原子回滚标定与检查点 |
-| `GET /api/optics/reconcile` | 支持可选 `?lens_serial=...`，返回面形对账摘要、PV/RMS 漂移与透镜挂起决策 |
+| `POST /api/optics/rollback` | 请求体 `{"target_version": int, "reason": str}`，原子回滚标定、检查点与透镜判定 |
+| `GET /api/optics/reconcile` | 支持可选 `?lens_serial=...` 与 `?include_history=1`，基于原子快照返回面形对账摘要、PV/RMS 漂移、透镜挂起/局部放行决策与历史判定 |
 
 ### CLI 子命令
 
